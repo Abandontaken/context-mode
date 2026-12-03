@@ -11,7 +11,7 @@ import {
   PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
   USER_DENY_REASON_PREFIX,
-  SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
+  SUBAGENT_NO_TYPE, SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
 } from "../contracts/constants.ts";
 import type {
   AdapterRow, CanonicalHookEvent, Chunk, Decision, DbHandle, EventKind, HookOutput, ProjectContext, ToolCall, ToolResultInfo,
@@ -436,7 +436,15 @@ function pathOf(input: Record<string, unknown>): string | null {
 
 async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv, settle: Settle): Promise<Decision> {
   const tool = ev.tool;
-  if (tool === undefined || tool.canonicalName.startsWith(OWN_TOOL_PREFIX)) return ALLOW; // step 1 (ADR-0009 §0)
+  if (tool === undefined) return ALLOW;
+  if (tool.canonicalName.startsWith(OWN_TOOL_PREFIX)) { // step 1 (ADR-0009 §0): the server wrote this call's row
+    // D-1440-CC-SUBAGENT-1 (#1440): the server sees no subagent marker; this hook does. It names the subagent on the
+    // server's row by call id (same detached write and spool as a journal row); it writes no row of its own.
+    if (isSubagentCall(ev) && tool.callId !== undefined) {
+      writeDetached(project, { t: "sub", callId: tool.callId, agent: ev.agent, subagent: ev.agentType || SUBAGENT_NO_TYPE }, "journal");
+    }
+    return ALLOW;
+  }
   const result = ev.result ?? { isError: false, bytes: 0 };
   const whole = wholeOutput(result, ev.sessionId, env);
   const text = whole.text;
@@ -446,25 +454,35 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // D-STATS-RET-1: the row is written once, after the decision, so returned_bytes is what the model got:
   // the replace text when the hook replaced the output, result.bytes when it allowed it whole. Same detached write.
   // D-STATS-RET-3: and after the encode stage, so a failed encode (the host gets the whole output) is not a saving.
-  const journal = (returned: number): void => {
-    if (kind === null) return;
-    const key = kind === "cmd" ? canonicalKey(tool.canonicalName, str(tool.input.command))
-      : kind === "toolerr" ? tool.canonicalName + ":" + stableJson(tool.input) : null; // step 3
+  // D-1437-STATS-ROW-1: a clean call with no journal kind of its own (A25) that the hook replaced gets one "index" row,
+  // so ctx_stats counts what it kept out (PRD §12). Its body stays "": the source row already holds the whole text.
+  // A subagent call names its type in `subagent` (NULL = main session); `agent` stays the host id.
+  const journal = (returned: number, replaced: boolean): void => {
+    const k = kind ?? (replaced ? "index" : null);
+    if (k === null) return;
+    const path = pathOf(tool.input);
+    const key = k === "cmd" ? canonicalKey(tool.canonicalName, str(tool.input.command))
+      : k === "toolerr" ? tool.canonicalName + ":" + stableJson(tool.input)
+      : k === "index" ? path ?? tool.canonicalName : null; // step 3
     appendDetached(project, ev.sessionId, { // step 4; body is the whole text (D-M3-H2-6)
-      session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind, tool: tool.canonicalName, key,
-      path: pathOf(tool.input), ok: result.isError ? 0 : 1, exit_code: exitCodeOf(text), bytes: result.bytes,
-      body: text, turn: ev.turn ?? 0, sandbox_bytes: result.bytes, returned_bytes: returned,
+      session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: k, tool: tool.canonicalName, key,
+      path, ok: result.isError ? 0 : 1, exit_code: exitCodeOf(text), bytes: result.bytes,
+      body: k === "index" ? "" : text, turn: ev.turn ?? 0, sandbox_bytes: result.bytes, returned_bytes: returned,
+      subagent: isSubagentCall(ev) ? (ev.agentType || SUBAGENT_NO_TYPE) : null,
     });
   };
   let decision: Decision;
   try {
     decision = await postReplace(ev, row, project, env, tool, result, text, whole.file);
   } catch (err) {
-    journal(result.bytes); // the call still gets its row; the caller turns the throw into the failure output
+    journal(result.bytes, false); // the call still gets its row; the caller turns the throw into the failure output
     throw err;
   }
   const decided = decision;
-  settle.run = (encoded) => journal(encoded && decided.kind === "replace" ? Buffer.byteLength(decided.output) : result.bytes);
+  settle.run = (encoded) => {
+    const replaced = encoded && decided.kind === "replace";
+    journal(replaced ? Buffer.byteLength(decided.output) : result.bytes, replaced);
+  };
   return decision;
 }
 

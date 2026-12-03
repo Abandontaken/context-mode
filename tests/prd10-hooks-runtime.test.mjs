@@ -443,7 +443,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const out = parsed(await handleHook("claude-code", p, env));
     const replaced = replacedText(out.updatedToolOutput);
     const more = replaced.slice(replaced.lastIndexOf("\n" + CCP + "ctx_search("));
-    assert.ok(!more.includes('[""]'), "the more line has no empty query: " + more);
+    assert.ok(!more.includes('ctx_search({queries:[""]'), "the ranked query is never empty: " + more);
     assert.ok(more.includes("cat big.log"), "the more line queries the command text: " + more);
   });
 
@@ -454,7 +454,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       if (typeof out.updatedToolOutput !== "string") continue; // row has no replace channel for this tool
       const replaced = out.updatedToolOutput;
       const more = replaced.slice(replaced.lastIndexOf("\n" + CCP + "ctx_search("));
-      assert.ok(!more.includes('[""]'), tool + ": no empty query: " + more);
+      assert.ok(!more.includes('ctx_search({queries:[""]'), tool + ": the ranked query is never empty: " + more);
       assert.ok(more.includes(want), tool + ": the more line queries " + want + ": " + more);
     }
   });
@@ -563,6 +563,33 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(s.produced, Buffer.byteLength(text));
     assert.equal(s.returned, Buffer.byteLength(replaced));
     assert.ok(s.saved > 0, "Saved > 0 for the replaced call: " + reply.text);
+  });
+
+  // #1437: every output the hook replaced counts in ctx_stats (PRD §12 one formula, D-STATS-VALUE-1 (2)), also a
+  // clean Read, which has no journal kind of its own (A25 covered the compaction journal, not the saving).
+  test("#1437: a replaced Read journals a row with its bytes, and ctx_stats shows the saving", async () => {
+    const text = bigText(160000);
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/big.log", description: "needle target" }, tool_use_id: "toolu_r1437", tool_response: text });
+    const out = parsed(await handleHook("claude-code", p, env));
+    const replaced = replacedText(out.updatedToolOutput);
+    const rows = await waitRows("SELECT sandbox_bytes, returned_bytes FROM events WHERE session_id = ? AND tool = 'Read'", [p.session_id], 1);
+    assert.deepEqual(rows.map((r) => ({ ...r })), [{ sandbox_bytes: Buffer.byteLength(text), returned_bytes: Buffer.byteLength(replaced) }]);
+    const s = statsSession((await ctxStats.handler({}, searchCtx(p.session_id))).text, p.session_id);
+    assert.deepEqual(s, { produced: Buffer.byteLength(text), returned: Buffer.byteLength(replaced), saved: Buffer.byteLength(text) - Buffer.byteLength(replaced) });
+  });
+
+  // #1437: "By agent" shows each subagent type under its host; the host row stays the sum of all its calls.
+  test("#1437: a replaced subagent call shows as its own row under the host in ctx_stats By agent", async () => {
+    const text = bigText(160000);
+    const p = cc({ hook_event_name: "PostToolUse", agent_id: "sub-1437", agent_type: "sheller", tool_name: "Bash", tool_input: { command: "cat big.log", description: "needle target" }, tool_use_id: "toolu_s1437", tool_response: { stdout: text, stderr: "", interrupted: false, isImage: false } });
+    const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
+    await waitRows("SELECT 1 FROM events WHERE session_id = ? AND kind = 'cmd'", [p.session_id], 1);
+    const reply = (await ctxStats.handler({}, searchCtx(p.session_id))).text;
+    const line = reply.split("\n").find((l) => l.startsWith("| agent claude-code/sheller |"));
+    assert.ok(line !== undefined, "no subagent row in the table: " + reply);
+    const [made, sent] = line.split("|").slice(2, 4).map((c) => Number(c.trim().split(" ")[0]));
+    assert.ok(made >= Buffer.byteLength(text) && sent >= Buffer.byteLength(replaced), line);
+    assert.ok(reply.slice(reply.indexOf("By agent (this project)")).includes("\n    sheller "), "report row under the host: " + reply);
   });
 
   test("D-STATS-RET-1: an allowed small output journals returned_bytes = its bytes", async () => {
@@ -680,7 +707,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
       assert.equal(src.length, 1);
       const id = "s" + Number(src[0].id).toString(36);
-      const handle = CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) searches the whole output (" + Buffer.byteLength(text) + " B).";
+      const handle = CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) (" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order.";
       const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, DOC_TOOL, realpathSync.native(repo));
       assert.equal(replaced, body + handle + twin);
     }
@@ -1024,7 +1051,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description ?? p.tool_input.command;
-    const golden = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) searches the whole output (" + Buffer.byteLength(text) + " B).";
+    const golden = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order.";
     // D-CC-POINTER-2 (#1358): the claude-code line then names the MCP-free search.mjs call; it sits outside the
     // selection budget, so the body is the same as before and the bound grows by the twin only.
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
@@ -1045,7 +1072,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(src.length, 1);
     const last = replaced.slice(replaced.lastIndexOf("\n") + 1);
     assert.ok(last.includes(", source:" + JSON.stringify("s" + Number(src[0].id).toString(36)) + "})"), last);
-    assert.ok(last.includes("searches the whole output (" + Buffer.byteLength(text) + " B)."), last);
+    assert.ok(last.includes("(" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order."), last);
   });
 
   // D-CC-POINTER-7 (#1342, #1358): the twin names the project dir in its native form (resolve.ts realpathSync.native:
@@ -1078,7 +1105,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description;
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
-    assert.equal(replaced.slice(nl + 1), CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) searches the whole output (" + Buffer.byteLength(text) + " B)." + twin);
+    assert.equal(replaced.slice(nl + 1), CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (" + Buffer.byteLength(text) + " B); queries:[\"\"] is in order." + twin);
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
     const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
@@ -3237,8 +3264,8 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
   test("REPLACE_HANDLE_LINE and renderState take the host prefix; the intent is never rewritten", () => {
     const p = "mcp_context-mode_";
     const line = REPLACE_HANDLE_LINE("grep ctx_search notes", "s1", 9, p);
-    assert.equal(line, p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) searches the whole output (9 B).');
-    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'ctx_search({queries:["q"], source:"s1"}) searches the whole output (9 B).');
+    assert.equal(line, p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) (9 B); queries:[""] is in order.');
+    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'ctx_search({queries:["q"], source:"s1"}) (9 B); queries:[""] is in order.');
     const rows = [{
       seq: 1, session_id: "s1", worktree: "/w", agent: "gemini", kind: "prompt", tool: null, key: null, path: null, ok: 1,
       exit_code: null, bytes: 0, body: "fix the login test", turn: 1, sandbox_bytes: 0, returned_bytes: 0, created_at: 0, accessed_at: 0,

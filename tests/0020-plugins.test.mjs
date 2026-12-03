@@ -512,10 +512,12 @@ describe("ADR-0020 plugins", () => {
       };
     }
 
-    test("#534/#809 pi-help-skip-bootstrap: loading the extension registers no tool and runs no hook", () => {
+    // #1435 (D-1435-PI-LOAD-1): the in-process tools register at load; no child process exists (next test), so
+    // `pi --help` still starts nothing and runs no hook.
+    test("#534/#809 pi-help-skip-bootstrap: loading the extension registers the in-process tools and runs no hook", () => {
       const pi = mockPi();
       piExtension(pi);
-      assert.deepEqual(pi.registered, []);
+      assert.equal(pi.registered.length, 9);
       assert.ok(pi.handlers.before_agent_start?.length >= 1, "bootstrap is bound to before_agent_start");
     });
 
@@ -631,8 +633,10 @@ describe("ADR-0020 plugins", () => {
       assert.equal(tools.size, 9);
       for (const [name, t] of tools) {
         assert.equal(t.loadMode, "essential", name);
-        const { loadMode, execute, ...rest } = t;
+        // D-1438-CORRECTED-CALL-1: prepareArguments runs before Pi's own schema check so a bad call gets checkCall's line.
+        const { loadMode, execute, prepareArguments, ...rest } = t;
         assert.equal(typeof execute, "function", name);
+        assert.equal(typeof prepareArguments, "function", name);
         assert.deepEqual(Object.keys(rest), ["name", "label", "description", "parameters"], name);
         assert.equal(rest.label, name);
         assert.equal(typeof rest.description, "string");
@@ -679,8 +683,9 @@ describe("ADR-0020 plugins", () => {
     });
 
     test("before_agent_start: a registerTool failure is retried on the next turn (#1098)", async () => {
-      const { pi, handlers, tools } = fakePi({ failRegister: { n: 1 } });
+      const { pi, handlers, tools } = fakePi({ failRegister: { n: 2 } }); // #1435: load and turn 1 both fail
       piExtension(pi);
+      assert.equal(tools.size, 0, "the load registration failed");
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
       assert.equal(tools.size, 0);
       await handlers.get("before_agent_start")({ systemPrompt: "" }, ctxFor("s3"));
@@ -865,6 +870,36 @@ describe("ADR-0020 plugins", () => {
       const toolResult = await start("pi-1352-d", () => ({ contextMode: { excludeTools: ["fetch_content"] } }));
       assert.equal(await toolResult(resultEvent("fetch_content", "d1", { isError: true })), undefined);
       assert.equal((await rowsOf("pi-1352-d", "toolerr")).length, 1, "the error row is written");
+    });
+
+    test("[#1439] the stub names the ordered read, and that exact call gives the output back from byte 0 with its responseId", async () => {
+      // #1439: the pointer named only the ranked call; with prompt words (D-HA-GEMINI-HINT-1) that call returns ranked
+      // hits, so a responseId at the head of a fetch_content text was gone. ADR-0027 FR2: the stub names the exact way back.
+      const handlers = new Map();
+      const tools = new Map();
+      const pi = { on: (n, f) => handlers.set(n, f), registerTool: (t) => tools.set(t.name, t) };
+      piExtension(pi);
+      const ctx = { cwd: repo, sessionManager: { getSessionId: () => "pi-1439-a" } };
+      await handlers.get("before_agent_start")({ systemPrompt: "" }, ctx);
+      await handlers.get("input")?.({ text: "quote the install template verbatim" }, ctx);
+      const body = Array.from({ length: 300 }, (_, i) => "Para " + i + ": install template step " + i + " with words.\n").join("");
+      const text = "Response ID: rsp_HEAD01\n\n" + body;
+      const out = await handlers.get("tool_result")({
+        toolName: "fetch_content", toolCallId: "e1", input: { url: "https://example.invalid/e1" },
+        content: [{ type: "text", text }], details: {}, isError: false,
+      }, ctx);
+      const stub = out.content[0].text;
+      assert.ok(Buffer.byteLength(stub) < Buffer.byteLength(text) / 2, "the content is replaced");
+      // D-1439-ORDERED-HANDLE-1: the handle line names the ranked call, then the same call with queries:[""] for the ordered read.
+      const head = ', source:"';
+      const at = stub.indexOf(head);
+      assert.ok(at >= 0 && stub.endsWith('; queries:[""] is in order.'), "the stub names the ordered read: " + stub);
+      const source = stub.slice(at + head.length, stub.indexOf('"', at + head.length));
+      const r = await tools.get("ctx_search").execute("e2", { queries: [""], source }, undefined, undefined, ctx);
+      const back = r.content.map((c) => c.text).join("");
+      const id = back.indexOf("Response ID: rsp_HEAD01");
+      assert.ok(id >= 0, "the ordered read returns the responseId line");
+      assert.ok(id < back.indexOf("Para 0:") && back.indexOf("Para 0:") < back.indexOf("Para 1:"), "in order, from byte 0");
     });
   });
 
@@ -1113,8 +1148,10 @@ describe("ADR-0020 plugins", () => {
       }
     });
 
-    test("[T11] the OMP entry registers the 9 tools at load; the Pi entry in the first before_agent_start", async () => {
-      for (const [agent, atLoad] of [["omp", 9], ["pi", 0]]) {
+    // #1435: Pi entry registers at load too (Pi loader: "registerTool() is valid during extension load"), so a host
+    // that builds call 1's tool list before before_agent_start still sees the 9 tools. Call-1 bytes stay the same.
+    test("[T11] the OMP and Pi entries register the 9 tools at load; before_agent_start adds none twice", async () => {
+      for (const [agent, atLoad] of [["omp", 9], ["pi", 9]]) {
         const names = [];
         const handlers = new Map();
         piEntry.hostExtension({ on: (name, fn) => handlers.set(name, fn), registerTool: (t) => names.push(t.name) }, agent);
@@ -1127,7 +1164,7 @@ describe("ADR-0020 plugins", () => {
       }
       const names = [];
       piExtension({ on() {}, registerTool: (t) => names.push(t.name) });
-      assert.equal(names.length, 0, "the Pi default export registers nothing at load");
+      assert.equal(names.length, 9, "the Pi default export registers the 9 tools at load (#1435)");
     });
 
     test("[T12] two prompts: turns 1 and 2 on both entries, also with the same prompt text", async () => {
