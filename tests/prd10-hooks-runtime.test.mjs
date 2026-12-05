@@ -459,6 +459,33 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     }
   });
 
+  // #1445: "OMP: the replace pointer for `read` uses the tool name as the query". Pi, OMP (`path`, intent `i`) and
+  // OpenCode (`filePath`) read inputs name the file under READ_PATH_KEYS, so the pointer query is that path, not "read".
+  test("#1445: a pi, omp or opencode read replace queries the read path, never the tool name", async () => {
+    const text = Array.from({ length: 300 }, (_, k) => "line " + (k + 1) + " spill payload alpha beta gamma delta " + "x".repeat(30)).join("\n");
+    const cases = [
+      ["omp", { type: "tool_result", sessionId: "s-1445-omp", cwd: repo, toolName: "read", toolCallId: "c1", input: { path: "/tmp/omp-9.log", i: "Reading log file" }, content: [{ type: "text", text }], isError: false }, "/tmp/omp-9.log"],
+      ["pi", { type: "tool_result", sessionId: "s-1445-pi", cwd: repo, toolName: "read", toolCallId: "c2", input: { path: "/tmp/spill-9.log" }, content: [{ type: "text", text }], isError: false }, "/tmp/spill-9.log"],
+      ["opencode", { type: "execute.after", sessionID: "s-1445-oc", directory: repo, tool: "read", args: { filePath: "/tmp/oc-9.log" }, callID: "c3", output: text }, "/tmp/oc-9.log"],
+    ];
+    // The handle line is a string somewhere in the host's JSON reply: walk the parsed reply to it.
+    const pointer = (v) => typeof v === "string" ? (v.includes("queries:[") ? v : null)
+      : v && typeof v === "object" ? Object.values(v).map(pointer).find((x) => x !== null) ?? null : null;
+    const got = {};
+    for (const [agent, raw, want] of cases) {
+      const out = await handleHook(agent, raw, env);
+      assert.equal(out.exitCode, 0);
+      let reply;
+      try { reply = JSON.parse(out.stdout); } catch { reply = out.stdout; } // opencode replies with the text itself
+      const line = pointer(reply);
+      assert.ok(line !== null, agent + ": the read output is replaced with a ctx_search pointer: " + out.stdout.slice(0, 300));
+      assert.ok(Buffer.byteLength(out.stdout) < Buffer.byteLength(text), agent + ": savings stay: the replace is smaller than the output");
+      const at = line.indexOf("queries:[") + 8;
+      got[agent] = JSON.parse(line.slice(at, line.indexOf("], source:", at) + 1))[0] === want;
+    }
+    assert.deepEqual(got, { omp: true, pi: true, opencode: true }, "each pointer queries the read path");
+  });
+
   // D-R41-READ-OFFSET-1 (#1314, joucarvalho): "Read with offset/limit over 4 KB comes back as a 96 B ctx_search pointer".
   // A bounded Read is the user's own small window: the host's result reaches the model whole. A full Read still replaces.
   test("D-R41-READ-OFFSET-1: a Read with offset or limit over REPLACE_TRIGGER_BYTES is never replaced (#1314)", async () => {
@@ -2463,6 +2490,19 @@ describe("PRD-v2 section 10: hook never errors (D-HNE-GUARD-1)", () => {
       }
     });
 
+    // #1448: Pi (and OMP, OpenCode) run the hook in Bun, whose process.version is its node-compat string (Bun 1.3.14 says
+    // v24.3.0). The in-process hook runs on Bun, not on that Node, so the Node gate must not fire there.
+    if (INPROC.has(host)) test(`[#1448] ${host}: on Bun (node-compat v24.3.0) the hook has no NODE_TOO_OLD`, () => {
+      const pre = join(root, "fake-bun-1448.cjs");
+      writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v24.3.0' }); Object.defineProperty(process.versions, 'bun', { value: '1.3.14', enumerable: true });");
+      for (const tool of [h.own, h.safe, h.shell]) {
+        const r = run(host, h.pay(tool, tool === h.shell ? CMD : { code: "1" }), { preload: pre });
+        const reason = denyText(host, r) ?? "";
+        assert.ok(!reason.includes("NODE_TOO_OLD") && !r.stderr.includes("NODE_TOO_OLD") && !r.stderr.includes("needs Node 24.15.0"), `${host}/${tool} must not gate Bun on its node-compat version: ${(reason + r.stderr).slice(0, 300)}`);
+        assert.equal(logLines(r.home).some((l) => l.stage === "node"), false, `${host}/${tool} no node-stage line in hook-errors.log`);
+      }
+    });
+
     test(`[D-HNE-GUARD-1] ${host}: unreadable stdin is logged and answered with exit 0`, () => {
       const r = run(host, "{not json");
       assert.equal(r.status, 0);
@@ -2911,6 +2951,53 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
       assert.ok(r !== undefined, p + " is replaced");
       assert.ok(Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, p + ": replaced text is under half the raw output");
     }
+  });
+
+  // #1444: omp spills a long bash output to its own artifact store and tells the model to `read local://N.log` for the
+  // full text; omp pages that read at 300 lines itself. That host read reaches the model whole on the omp row only
+  // (like D-R48-OWN-FILE-1 and D-1404-SKILL-LOAD-1); the bash call that wrote the spill still gets the pointer.
+  test("omp tool_result of a `read` of its own local:// spill reaches the model whole; bash still replaces (#1444)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { handlers, ctx } = await ompHandlers(repo);
+    const replaced = [];
+    for (const p of ["local://9.log", "local://12.log"]) {
+      const r = await handlers.tool_result({ type: "tool_result", toolCallId: "l-" + p, toolName: "read", input: { path: p },
+        content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+      if (r !== undefined) replaced.push(p);
+    }
+    assert.deepEqual(replaced, [], "an omp local:// spill read reaches the model whole");
+    const b = await handlers.tool_result({ type: "tool_result", toolCallId: "b-1444", toolName: "bash", input: { command: "cat logs/app.log" },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok(b !== undefined && Buffer.byteLength(b.content[0].text) < Buffer.byteLength(big) / 2, "the bash call is still replaced");
+  });
+
+  test("pi tool_result of a `read` of a local:// path is still replaced: the rule is on the omp row only (#1444)", async (t) => {
+    const { repo, big } = sandbox(t);
+    const { hostExtension } = await import("../src/entries/pi.ts");
+    const handlers = {};
+    hostExtension({ on: (e, h) => { handlers[e] = h; }, registerTool: () => {} }, "pi");
+    const ctx = { cwd: repo, sessionManager: { getSessionId: () => "p1444" } };
+    await handlers.before_agent_start({ systemPrompt: ["base"] }, ctx);
+    const r = await handlers.tool_result({ type: "tool_result", toolCallId: "pl-1", toolName: "read", input: { path: "local://9.log" },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok(r !== undefined && Buffer.byteLength(r.content[0].text) < Buffer.byteLength(big) / 2, "pi local:// read is replaced");
+  });
+
+  // D-0027-LOSTBET-1 case b on the omp row (#1446): a ranged read written in the path (D-1392-OMP-RANGE-1) after a
+  // replaced full read of the same file is a lost bet, the same as an offset/limit read. The next full read of that
+  // file in the session passes whole up to OUTPUT_CAP. Repro on main 285ae98b and npm 2.2.6: it was replaced again.
+  test("omp: a ranged `read` (path:N-M) after a replaced full read marks the lost bet; the next full read passes whole (#1446)", async (t) => {
+    const { repo } = sandbox(t);
+    let big = "";
+    for (let i = 0; Buffer.byteLength(big) < REPLACE_TRIGGER_BYTES * 2; i++) big += "line " + i + " notes rule text alpha beta gamma\n";
+    assert.ok(Buffer.byteLength(big) > REPLACE_TRIGGER_BYTES && Buffer.byteLength(big) <= OUTPUT_CAP, "the file is a replace candidate under OUTPUT_CAP");
+    writeFileSync(path.join(repo, "logs", "notes.md"), big);
+    const { handlers, ctx } = await ompHandlers(repo);
+    const read = (id, p) => handlers.tool_result({ type: "tool_result", toolCallId: id, toolName: "read", input: { path: p },
+      content: [{ type: "text", text: big }], isError: false, details: undefined }, ctx);
+    assert.ok((await read("lb1", "logs/notes.md")) !== undefined, "the first full read is a bet: replaced");
+    assert.equal(await read("lb2", "logs/notes.md:1-120"), undefined, "the ranged read reaches the model whole (D-1392-OMP-RANGE-1)");
+    assert.equal(await read("lb3", "logs/notes.md"), undefined, "the bet on logs/notes.md was lost: the next full read passes whole");
   });
 
   test("gemini AfterTool of a bounded read_file (offset/limit) is not replaced (#1314)", async (t) => {
