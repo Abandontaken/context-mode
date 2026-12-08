@@ -53,10 +53,13 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // call with queries:[""] gives the output back from byte 0 in order (a responseId at its head, a quote). Only the
 // changed argument is named and "searches the whole output" goes (the call says it), so the line keeps its byte length:
 // the selection and the stub size stay the same, byte for byte.
+// D-1454-CUT-CUE-1 (#1454, ADR-0027 line 83): the line opens with "Cut, N B: " so the caller knows the lines above are
+// a part of an N B output, not all of it. The size moves to the head and " is" and the last "." go, so the line keeps
+// its byte length: the stub size stays the same, byte for byte.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const queries = asked === "" ? [intent] : [intent, asked];
   const source = JSON.stringify(handle);
-  return prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}) (" + bytes + " B); queries:[\"\"] is in order.";
+  return "Cut, " + bytes + " B: " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}); queries:[\"\"] in order";
 }
 // D-CC-POINTER-1 (#1342, ADR-0016 line 16): the handle line of a subagent replace in case B or C. It names no ctx
 // tool (the subagent cannot call one). It states the size and the short id; it names Read with offset and limit
@@ -296,6 +299,7 @@ export const DENY_EXEC_TOOL = "ctx_execute"; // curl/http/build alternative
 export const DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"] as const);
 
 export const USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern "; // impl/08 §6.1 step 3, v1 text verbatim; + pattern
+export const USER_ASK_REASON_PREFIX = "context-mode: this call matches your ask rule "; // D-1465-CC-ASK-1; + pattern
 export const POLICY_UNREADABLE_LINE = "context-mode: your deny rules could not be read. Fix: run ctx_doctor."; // DECISIONS-r9 E2
 export const PARSE_ERROR_DENY_LINE = "context-mode: could not parse this command; it may be blocked by your own rules. Run it through ctx_execute instead."; // impl/08 §6.1 step 5b, Q4
 

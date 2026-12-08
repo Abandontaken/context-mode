@@ -11173,7 +11173,7 @@ var REPLACE_CHUNK_BYTES = 48;
 function REPLACE_HANDLE_LINE(intent, handle, bytes5, prefix = "", asked = "") {
   const queries = asked === "" ? [intent] : [intent, asked];
   const source = JSON.stringify(handle);
-  return prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}) (" + bytes5 + ' B); queries:[""] is in order.';
+  return "Cut, " + bytes5 + " B: " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + '}); queries:[""] in order';
 }
 function SUBAGENT_HANDLE_LINE(handle, bytes5, read3) {
   return "The full output (" + bytes5 + " B) is stored as " + handle + "; above is the best-matching part." + (read3 ? " Read the file with offset and limit for other lines." : "");
@@ -11440,6 +11440,7 @@ var DENY_INTENT_DEFAULT = "state what you need";
 var DENY_EXEC_TOOL = "ctx_execute";
 var DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"]);
 var USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern ";
+var USER_ASK_REASON_PREFIX = "context-mode: this call matches your ask rule ";
 var POLICY_UNREADABLE_LINE = "context-mode: your deny rules could not be read. Fix: run ctx_doctor.";
 var PARSE_ERROR_DENY_LINE = "context-mode: could not parse this command; it may be blocked by your own rules. Run it through ctx_execute instead.";
 var HOOK_ERROR_LOG_FILE = "hook-errors.log";
@@ -11638,7 +11639,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "940f79be80166cd063cf6d3bfbe8611333f429c4" : void 0;
+var BUNDLE_SHA = true ? "35a67328121f6c6ddb7dcbb6b000fbef1fb68a84" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -12324,7 +12325,7 @@ var PI_EVENTS = {
   tool_call: { event: "PreToolUse" },
   tool_result: { event: "PostToolUse" }
 };
-var NATIVE_TO_CANONICAL = { bash: "Bash", read: "Read", edit: "Edit", write: "Write" };
+var NATIVE_TO_CANONICAL = { bash: "Bash", read: "Read", edit: "Edit", write: "Write", skill: "Skill" };
 function record2(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? v : {};
 }
@@ -12370,7 +12371,7 @@ function stdoutFor(ev, d) {
 }
 function encode(ev, d, _extra) {
   const out = stdoutFor(ev, d);
-  if (d?.kind === "allow") return out;
+  if (d?.kind === "allow" || d?.kind === "ask") return out;
   return { stdout: out.stdout, exitCode: out.exitCode, role: PI_ROLE, content: out.stdout, timestamp: Date.now() };
 }
 function checkPermission(out) {
@@ -12489,8 +12490,15 @@ function outputOf(resp) {
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
     const slot = textSlot(resp);
     if (slot !== null) return slot.text;
+    const { originalFile, ...seen } = resp;
+    if (typeof originalFile === "string") return JSON.stringify(seen);
   }
   return JSON.stringify(resp);
+}
+function editConfirmation(r) {
+  if (typeof r.filePath !== "string" || !("originalFile" in r) || !("structuredPatch" in r)) return null;
+  if (r.type === "create") return "File created successfully at: " + r.filePath;
+  return "The file " + r.filePath + " has been updated successfully.";
 }
 function textSlot(r) {
   const file2 = r.file;
@@ -12548,6 +12556,10 @@ function readResult2(resp) {
   const text = outputOf(resp);
   const isError = typeof resp === "object" && resp !== null && resp.is_error === true;
   const info = { isError, bytes: Buffer.byteLength(text), text };
+  if (typeof resp === "object" && resp !== null && !Array.isArray(resp)) {
+    const confirm = editConfirmation(resp);
+    if (confirm !== null) info.bytes = Buffer.byteLength(confirm);
+  }
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && isShellShape(resp)) info.shape = resp;
   if (typeof resp === "object" && resp !== null && !Array.isArray(resp) && !isShellShape(resp)) {
     if (textSlot(resp) !== null) info.shape = resp;
@@ -12610,6 +12622,8 @@ function encodeClaudeShape(ev, d, hasReplace2) {
       return out({ additionalContext: d.text });
     case "deny":
       return out({ permissionDecision: "deny", permissionDecisionReason: d.rewritten === void 0 ? d.reason : d.rewritten + "\n" + d.reason });
+    case "ask":
+      return out({ permissionDecision: "ask", permissionDecisionReason: d.reason });
     case "replace":
       return hasReplace2 && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output) }) : { stdout: "", exitCode: 0 };
   }
@@ -12798,6 +12812,8 @@ function decode4(raw) {
 }
 function encode4(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return EMPTY2;
     case "hint":
@@ -12930,6 +12946,8 @@ function decode6(raw) {
 var EMPTY3 = { stdout: "", exitCode: 0 };
 function encode6(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return EMPTY3;
     case "hint":
@@ -13128,6 +13146,8 @@ function decode8(raw) {
 function encode8(ev, d, _extra) {
   if (ev.event === "UserPromptSubmit") return { stdout: d.kind === "hint" ? d.text : "", exitCode: 0 };
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return { stdout: "", exitCode: 0 };
     case "hint":
@@ -13217,6 +13237,8 @@ function decode10(raw) {
 }
 function encode10(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return { stdout: "", exitCode: 0 };
     case "hint":
@@ -15321,21 +15343,28 @@ function readOne(file2) {
   }
   if (!isObject2(doc)) return { kind: "bad" };
   const perms = doc.permissions;
-  if (perms === void 0) return { kind: "ok", deny: [] };
+  if (perms === void 0) return { kind: "ok", deny: [], ask: [] };
   if (!isObject2(perms)) return { kind: "bad" };
-  const deny2 = perms.deny;
-  if (deny2 === void 0) return { kind: "ok", deny: [] };
-  if (!Array.isArray(deny2) || !deny2.every((p) => typeof p === "string")) return { kind: "bad" };
-  return { kind: "ok", deny: deny2 };
+  const deny2 = ruleList(perms.deny);
+  const ask = ruleList(perms.ask);
+  return deny2 === null || ask === null ? { kind: "bad" } : { kind: "ok", deny: deny2, ask };
 }
-function readUserDeny(projectDir, agent) {
-  const out = [];
+function ruleList(v) {
+  if (v === void 0) return [];
+  return Array.isArray(v) && v.every((p) => typeof p === "string") ? v : null;
+}
+function readUserRules(projectDir, agent) {
+  const deny2 = [];
+  const ask = [];
   for (const file2 of denyFiles(projectDir, agent)) {
     const r = readOne(file2);
     if (r.kind === "bad") return null;
-    if (r.kind === "ok") out.push(...r.deny);
+    if (r.kind === "ok") {
+      deny2.push(...r.deny);
+      ask.push(...r.ask);
+    }
   }
-  return out;
+  return { deny: deny2, ask };
 }
 function tokenize(glob, path8) {
   const toks = [];
@@ -15670,7 +15699,7 @@ var deny = (reason) => ({ kind: "deny", reason });
 var str = (v) => typeof v === "string" ? v : void 0;
 var present = (v) => v !== void 0 && v !== null;
 var has = (list4, v) => list4.includes(v);
-function decide(ev, row5, userDeny, root = ev.cwd) {
+function decide(ev, row5, userDeny, root = ev.cwd, userAsk = []) {
   const tool = ev.tool;
   if (tool === void 0) return ALLOW;
   const canonical = tool.canonicalName;
@@ -15683,6 +15712,10 @@ function decide(ev, row5, userDeny, root = ev.cwd) {
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+    const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
+    if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
+  }
   if (canonical === WEBFETCH) return webFetch(input, row5);
   if (canonical === BASH) return bash(ev, row5, input, rules, root);
   if (canonical === READ) return read(ev, row5, input, root);
@@ -16177,7 +16210,9 @@ function containmentRootOf(dir, commonDir) {
   return commonRoot([dirname3(repoDir), ...worktrees]);
 }
 function resolveProject(agent, src) {
-  const source = sourceOf(agent);
+  return resolveProjectFrom(sourceOf(agent), agent, src);
+}
+function resolveProjectFrom(source, agent, src) {
   const dir = dirOf(source, src);
   if (dir === void 0) throw new CtxError("NO_PROJECT", { kind: source });
   const repo = gitDirs(dir);
@@ -16675,6 +16710,13 @@ function readSessionEvents(db, sessionId, kind) {
     return db.raw.prepare("SELECT * FROM events WHERE session_id = ? ORDER BY seq ASC").all(sessionId);
   }
   return db.raw.prepare("SELECT * FROM events WHERE session_id = ? AND kind = ? ORDER BY seq ASC").all(sessionId, kind);
+}
+function readStateRows(db, sessionId) {
+  if (sessionId === "") return [];
+  const oldest = db.raw.prepare("SELECT seq FROM events WHERE session_id = ? AND kind = 'prompt' ORDER BY seq DESC LIMIT 1 OFFSET ?").get(sessionId, MAX_CANDIDATES);
+  return db.raw.prepare(
+    "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, CASE WHEN kind = 'decision' OR (kind = 'prompt' AND seq >= ?) THEN body ELSE '' END AS body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at FROM events WHERE session_id = ? ORDER BY seq ASC"
+  ).all(oldest?.seq ?? 0, sessionId);
 }
 function readEventBySeq(db, seq) {
   const row5 = db.raw.prepare("SELECT * FROM events WHERE seq = ?").get(seq);
@@ -19294,16 +19336,72 @@ function readMaxSourceId(db) {
 function queryUnits(db, sessionId, q, limit, maxSourceId = Number.MAX_SAFE_INTEGER) {
   const match = searchTerms(q).join(" OR ");
   if (match === "" || sessionId === "") return [];
-  const span2 = stmt(
+  if (limit <= 0) return [];
+  const spans = stmt(
     db.raw,
-    "SELECT MIN(unit_lo) AS lo, MAX(unit_hi) AS hi FROM sources WHERE session_id = ? AND id <= ? AND unit_lo IS NOT NULL"
-  ).get(sessionId, maxSourceId);
-  if (span2 === void 0 || span2.lo === null || span2.hi === null) return [];
-  const rows = stmt(
+    "SELECT unit_lo AS lo, unit_hi AS hi FROM sources WHERE session_id = ? AND id <= ? AND unit_lo IS NOT NULL ORDER BY unit_lo"
+  ).all(sessionId, maxSourceId);
+  const los = [];
+  const his = [];
+  for (const sp of spans) {
+    const lo = Number(sp.lo);
+    const hi = Number(sp.hi);
+    const end = his.length - 1;
+    if (end >= 0 && lo <= his[end] + 1) his[end] = Math.max(his[end], hi);
+    else {
+      los.push(lo);
+      his.push(hi);
+    }
+  }
+  if (los.length === 0) return [];
+  const inSpan = (id) => {
+    let a = 0;
+    let b = los.length - 1;
+    while (a <= b) {
+      const m = a + b >> 1;
+      if (id < los[m]) b = m - 1;
+      else if (id > his[m]) a = m + 1;
+      else return true;
+    }
+    return false;
+  };
+  const rank = stmt(
     db.raw,
-    "SELECT u.source_id AS source_id, u.ord AS ord, u.body AS body, -bm25(line_units) AS score, s.label AS label FROM line_units u JOIN sources s ON s.id = u.source_id WHERE line_units MATCH ? AND u.rowid BETWEEN ? AND ? AND u.session_id = ? AND s.id <= ? ORDER BY bm25(line_units) LIMIT ?"
-  ).all(match, span2.lo, span2.hi, sessionId, maxSourceId, limit);
-  return rows.map((r) => ({ sourceId: Number(r.source_id), ord: Number(r.ord), label: r.label, body: r.body, score: r.score }));
+    "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ? AND rowid BETWEEN ? AND ? ORDER BY bm25(line_units) LIMIT ?"
+  );
+  const unit = stmt(db.raw, "SELECT source_id, session_id, ord, body FROM line_units WHERE rowid = ?");
+  const labelOf = stmt(db.raw, "SELECT label FROM sources WHERE id = ?");
+  const labels = /* @__PURE__ */ new Map();
+  const read3 = /* @__PURE__ */ new Map();
+  const load2 = (id, score) => {
+    const r = unit.get(id);
+    const sourceId = r === void 0 ? 0 : Number(r.source_id);
+    if (r === void 0 || r.session_id !== sessionId || sourceId > maxSourceId) return null;
+    let label2 = labels.get(sourceId);
+    if (label2 === void 0) {
+      label2 = labelOf.get(sourceId)?.label ?? "";
+      labels.set(sourceId, label2);
+    }
+    return { sourceId, ord: Number(r.ord), label: label2, body: r.body, score };
+  };
+  for (let window = limit * 2; ; window *= 4) {
+    const ranked = rank.all(match, los[0], his[his.length - 1], window);
+    const out = [];
+    for (const r of ranked) {
+      const id = Number(r.id);
+      if (!inSpan(id)) continue;
+      let u = read3.get(id);
+      if (u === void 0) {
+        u = load2(id, r.score);
+        read3.set(id, u);
+      }
+      if (u !== null) {
+        out.push(u);
+        if (out.length === limit) return out;
+      }
+    }
+    if (ranked.length < window) return out;
+  }
 }
 
 // src/core/compaction/candidates.ts
@@ -20773,7 +20871,7 @@ function withPrefix(template, row5) {
 }
 function compactText(db, ev, row5) {
   if (row5.compactSummary === "host") return prefixToolNames(COMPACT_POINTER_LINE, row5.toolNamePrefix);
-  return renderState(readSessionEvents(db, ev.sessionId), ev.turn ?? 0, void 0, row5.toolNamePrefix);
+  return renderState(readStateRows(db, ev.sessionId), ev.turn ?? 0, void 0, row5.toolNamePrefix);
 }
 async function sessionStart(ev, row5, project) {
   if (ev.source === "compact" && hasRecall(row5)) markCompacted(await hookDb(project), ev.sessionId);
@@ -20933,8 +21031,9 @@ function toolSetSources(ev, project, env) {
   return src;
 }
 async function preToolUse(ev, row5, project, env) {
-  const userDeny = readUserDeny(project.worktree, ev.agent);
-  const decision0 = decide(ev, row5, userDeny, project);
+  const rules = readUserRules(project.worktree, ev.agent);
+  const userDeny = rules === null ? null : rules.deny;
+  const decision0 = decide(ev, row5, userDeny, project, rules === null ? [] : rules.ask);
   let decision = decision0;
   if (decision0.kind === "deny" && isSubagentCall(ev) && !isUserPolicyDeny(decision0.reason, row5)) {
     const set3 = toolSetForAgentType(ev, toolSetSources(ev, project, env));
@@ -29841,6 +29940,7 @@ async function safeFetch(url4, signal) {
       } catch (err) {
         throw fail6(causeCode(err));
       }
+      if (current.protocol === "https:" && next.protocol !== "https:") throw fail6("ERR_REDIRECT_DOWNGRADE");
       current = parseUrl(next.href);
       continue;
     }
@@ -34746,7 +34846,7 @@ async function handler6(input, ctx) {
       if (row5 === null || row5.session_id !== sessionId) return reply3(RESUME_NO_ROW_LINE(input.seq), true);
       return reply3(row5.body, false);
     }
-    const rows = readSessionEvents(db, sessionId);
+    const rows = readStateRows(db, sessionId);
     const newest = rows.at(-1);
     if (newest === void 0) return reply3(RESUME_EMPTY_LINE, false);
     const sources = listSessionSources(db, sessionId, MAX_CANDIDATES).map((r) => "source " + sourceHandle(r.id) + ": " + r.label + " (" + r.bytes + " B)");
@@ -64080,8 +64180,9 @@ async function startServer(argv, env) {
       };
       let project;
       const projectOf = () => {
-        if (agent === void 0) throw new CtxError("NO_PROJECT", { kind: "--agent" });
-        project ??= resolveProject(agent, { env, argv: callArgv, cwd: workspaceCwdOf(meta3, process.cwd(), process.argv[1]), piCwd: void 0 });
+        if (agent === void 0 && unsupportedHostOf({ clientName: server.server.getClientVersion()?.name }) === void 0) throw new CtxError("NO_PROJECT", { kind: "--agent" });
+        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta3, process.cwd(), process.argv[1]), piCwd: void 0 };
+        project ??= agent === void 0 ? resolveProjectFrom("spawn-cwd", "gemini", src) : resolveProject(agent, src);
         return project;
       };
       const ctx = {
