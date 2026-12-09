@@ -249,6 +249,9 @@ export const MCP_SERVER_TOOL_PREFIX = "mcp__"; // Claude-shape MCP name; a bare 
 // D-1402-PLUGIN-CALL-1 (#1402): Claude Code gives a plugin mod's $.mcp.call this tool_use_id prefix (2.1.322 d6n/s_r);
 // the result goes back to the mod in a virtual message, never to the model.
 export const PLUGIN_CALL_ID_PREFIX = "toolu_plugin_";
+// D-1471-SCRIPT-CALL-1 (#1471): Claude Code Code Mode gives a tool call made inside a script one of these tool_use_id
+// prefixes (2.1.331 Dmt: startsWith("repl_") || startsWith("toolu_cc_")); the result goes back to the script, never to the model.
+export const SCRIPT_CALL_ID_PREFIXES: readonly string[] = Object.freeze(["repl_", "toolu_cc_"]);
 export const MCP_NAME_JOIN = "__"; // Claude-shape join between server and tool name
 export const GEMINI_MCP_PREFIX = "mcp_"; // generateValidName(): "mcp_" + server + "_" + tool (ADR-0016 Gemini row)
 export const GEMINI_NAME_EXTRA_CHARS = "_-.:"; // kept besides A-Z a-z 0-9; any other char becomes "_"
@@ -855,6 +858,16 @@ export function D10_DETAIL(mode: string): string { return `enforcement mode: ${m
 export function D10_PERMISSION_DETAIL(mode: string): string { return `enforcement mode: ${mode}; OpenCode permission rules apply to ctx_* tools`; }
 export const D10_PERMISSION_MISSING_DETAIL = "this OpenCode build gives plugins no permission check (ctx.permission.assert), so ctx_* tools cannot follow OpenCode permission rules";
 export const D10_PERMISSION_FIX = "opencode upgrade";
+// D-1470-SETTINGS-SKIP-1 (#1470): Claude Code settings files whose permission rules the hook skips; the files that parse apply.
+export function D10_RULES_SKIPPED_DETAIL(mode: string, files: readonly string[], othersApply: boolean): string {
+  const which = files.join(", ");
+  return othersApply
+    ? `enforcement mode: ${mode}; your permission rules apply from the other Claude Code settings files; the rules in ${which} apply once it is valid settings JSON`
+    : `enforcement mode: ${mode}; your permission rules apply once ${which} is valid settings JSON`;
+}
+export function D10_RULES_SKIPPED_FIX(files: readonly string[]): string {
+  return `make ${files.join(", ")} valid JSON, with permissions.deny and permissions.ask as lists of strings`;
+}
 // D-1331-OC-PERM-1: the action names the OpenCode built-in tools assert (2.x: core chunks shell/read/webfetch tools; 1.x: "bash").
 export const OC_SHELL_ACTION = "shell";
 export const OC_LEGACY_SHELL_ACTION = "bash";
