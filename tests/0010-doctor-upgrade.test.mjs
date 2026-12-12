@@ -1779,6 +1779,26 @@ describe("ADR-0010 doctor D5: hook round trip", { concurrency: CONC }, () => {
     assert.match(r.detail, /^codex lists 1 of 4 /);
   });
 
+  // D-1483-CODEX-UPDATE-1 (#1483, codex-cli 0.177.1 live): Codex hashes every file of the plugin root
+  // (codex-rs/hooks/src/engine/plugin_fingerprint.rs) and checks it at each hook run (plugin_trust.rs). Each release changes
+  // the bundle, so after each plugin update Codex lists all 4 hooks "modified" until the user approves them again.
+  // trusted_content_hash pins the old bundle; the fake's FAKE_CONTENT is the new one. The detail names Codex's own step.
+  const BUNDLE_NOW = "sha256:" + "ab".repeat(32); // the fake's default plugin hash
+  const BUNDLE_BEFORE = "sha256:" + "0".repeat(64); // the plugin hash setup trusted, one release back
+  const CODEX_UPDATE_DETAIL = "codex lists 4 of 4 context-mode plugin hooks modified, so they do not run; Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick \"Trust all and continue\", or run: context-mode setup";
+
+  test("[D-1483-CODEX-UPDATE-1] D5 native codex plugin, hooks trusted for the bundle on disk (0.166 hash): PASS", SKIP_SH, async (t) => {
+    const r = await checkHookRoundTrip(nativeCodex(t, { composite: true, toml: trustedToml(BUNDLE_NOW) }));
+    assert.deepEqual(r, { id: "D5", label: C.DOCTOR_LABEL.D5, status: "PASS", detail: C.DOCTOR_PASS_DETAIL });
+  });
+
+  test("[D-1483-CODEX-UPDATE-1] D5 native codex plugin after a plugin update (Codex lists modified): FAIL that says Codex asks again after each update and names /hooks", SKIP_SH, async (t) => {
+    const r = await checkHookRoundTrip(nativeCodex(t, { composite: true, toml: trustedToml(BUNDLE_BEFORE) }));
+    assert.equal(r.status, "FAIL", JSON.stringify(r));
+    assert.equal(r.detail, CODEX_UPDATE_DETAIL);
+    assert.equal(r.fixCommand, "context-mode setup --agents codex");
+  });
+
   test("[D-NI-CODEX-TRUST-3] D5 with no answer from Codex (not on PATH) does not claim untrusted: the round trip decides", async (t) => {
     const r = await checkHookRoundTrip(nativeCodex(t, { fake: false }));
     assert.equal(r.status, "PASS", JSON.stringify(r));
@@ -2456,6 +2476,14 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     assert.deepEqual(d5, { id: "D5", label: C.DOCTOR_LABEL.D5, status: "PASS", detail: C.DOCTOR_PASS_DETAIL });
   });
 
+  test("[D-1483-CODEX-UPDATE-1] ctx_doctor D5 in <test-home>/.codex after a plugin update: FAIL with Codex's own approval step, D3 stays PASS", RUN_SKIP, async (t) => {
+    const rows = await codexRunHome(t, { toml: trustedToml("sha256:" + "0".repeat(64)), env: { FAKE_COMPOSITE: "1" } }).run();
+    const d5 = rowOf(rows, "D5");
+    assert.equal(d5.status, "FAIL", JSON.stringify(d5));
+    assert.equal(d5.detail, "codex lists 4 of 4 context-mode plugin hooks modified, so they do not run; Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick \"Trust all and continue\", or run: context-mode setup");
+    assert.equal(rowOf(rows, "D3").status, "PASS", JSON.stringify(rowOf(rows, "D3")));
+  });
+
   test("[D-CODEX-HOME-RUN-1] D3 reads the Codex home the running plugin sits in, not <home>/.codex of another home", RUN_SKIP, async (t) => {
     const s = codexRunHome(t, { env: { USERPROFILE: undefined, HOME: tmp(t) } });
     const d3 = rowOf(await s.run(), "D3");
@@ -2722,7 +2750,10 @@ describe("ADR-0010 ctx_upgrade tool", { concurrency: CONC }, () => {
     assert.equal(hostUpdateCommand("claude-code", {}, "darwin"), C.UPGRADE_HOST_COMMAND["claude-code"]);
     assert.equal(hostUpdateCommand("opencode", { CLAUDE_CONFIG_DIR: "/p/cfg" }, "darwin"), C.UPGRADE_HOST_COMMAND.opencode);
     const doctorSrc = readFileSync(new URL("../src/core/tools/doctor.ts", import.meta.url), "utf8");
-    assert.ok(doctorSrc.includes("hostUpdateCommand(agent, env)"), "D1 still reaches hostUpdateCommand through d1UpdateCommand");
+    assert.ok(doctorSrc.includes("hostUpdateCommand(agent, env, process.platform, hostMajor)"), "D1 still reaches hostUpdateCommand through d1UpdateCommand");
+    // #1482: the OpenCode 1.19 loader (hostMajor 1) gets the 1.19 update line; 2.x and no loader keep `opencode plugin update`.
+    assert.equal(hostUpdateCommand("opencode", {}, "darwin", 1), "opencode plugin context-mode --global --force");
+    assert.equal(hostUpdateCommand("opencode", {}, "darwin", 2), C.UPGRADE_HOST_COMMAND.opencode);
   });
 
   test("[M5] upgrade/opencode-release-git-entry-becomes-npm-latest, siblings kept (#1309)", async (t) => {

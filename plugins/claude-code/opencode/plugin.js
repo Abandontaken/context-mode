@@ -36,6 +36,10 @@ function REPLACE_HANDLE_LINE(intent, handle, bytes6, prefix = "", asked = "") {
   const source = JSON.stringify(handle);
   return "Cut, " + bytes6 + " B. Call " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + '}) ([""] in order)';
 }
+function REPLACE_READ_LINE(handle, bytes6, prefix = "", asked = "") {
+  const call = prefix + "ctx_search({queries:[" + JSON.stringify(asked) + "], source:" + JSON.stringify(handle) + "})";
+  return "Cut, " + bytes6 + " B, stored whole. Call " + call + (asked === "" ? " (in order)" : ' ([""] in order)');
+}
 function SUBAGENT_HANDLE_LINE(handle, bytes6, read3) {
   return "The full output (" + bytes6 + " B) is stored as " + handle + "; above is the best-matching part." + (read3 ? " Read the file with offset and limit for other lines." : "");
 }
@@ -221,7 +225,7 @@ var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var MS_PER_DAY = 864e5;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 9;
+var SCHEMA_VERSION = 10;
 var RETENTION_SIZE_CAP_BYTES = 524288e3;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
@@ -498,7 +502,7 @@ var DECISION_ANSWERS_KEY = "answers";
 var DECISION_OPTION_KEY = "option";
 var DECISION_LABEL_JOIN = " | ";
 var RELEASE_REPO_URL = "https://github.com/mksglu/context-mode.git";
-var BUNDLE_SHA = true ? "29328e7efbbcca93b24000e5d920e592cba7cb85" : void 0;
+var BUNDLE_SHA = true ? "3fd9683e44ffdd6efd07831f78a9aabea2aca1e4" : void 0;
 var DOCTOR_CHECK_ORDER = Object.freeze(["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]);
 var DOCTOR_LABEL = Object.freeze({
   D1: "version",
@@ -911,6 +915,7 @@ var UPGRADE_HOST_COMMAND = Object.freeze({
   kiro: "npm i -g context-mode && context-mode setup --agents kiro",
   zcode: "npm i -g context-mode && context-mode setup --agents zcode"
 });
+var OPENCODE1_UPDATE_COMMAND = "opencode plugin context-mode --global --force";
 var PI_GIT_PACKAGE = "git:github.com/mksglu/context-mode@release";
 var OPENCODE_GIT_SPEC = "git+https://github.com/mksglu/context-mode.git#release";
 var V1_SCRIPT_NAMES = Object.freeze([
@@ -3765,7 +3770,8 @@ function claudeProfileEnv(env, platform = process.platform) {
   if (dir === void 0 || dir === "" || platform === "win32") return "";
   return `${CLAUDE_CONFIG_DIR_ENV}='${dir.split("'").join(`'"'"'`)}' `;
 }
-function hostUpdateCommand(agent, env, platform = process.platform) {
+function hostUpdateCommand(agent, env, platform = process.platform, hostMajor) {
+  if (agent === "opencode" && hostMajor === 1) return OPENCODE1_UPDATE_COMMAND;
   const cmd = UPGRADE_HOST_COMMAND[agent];
   if (agent !== "claude-code") return cmd;
   const profile = claudeProfileEnv(env, platform);
@@ -5300,6 +5306,9 @@ var DDL_V9 = `
 ALTER TABLE events ADD COLUMN call_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id IS NOT NULL;
 `;
+var DDL_V10 = `
+CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, seq, kind, ok, path, turn);
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -5309,7 +5318,8 @@ var MIGRATIONS = [
   { version: 6, sql: DDL_V6 },
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
-  { version: 9, sql: DDL_V9 }
+  { version: 9, sql: DDL_V9 },
+  { version: 10, sql: DDL_V10 }
 ];
 function applyMigrations(db, fromVersion) {
   if (fromVersion === SCHEMA_VERSION2) return;
@@ -5468,6 +5478,7 @@ async function openDb(project, opts) {
   }
 }
 function withWrite(db, fn) {
+  if (db.raw.isTransaction) return fn(db);
   db.raw.exec("BEGIN IMMEDIATE");
   try {
     const result = fn(db);
@@ -5652,10 +5663,52 @@ function readSessionEvents(db, sessionId, kind) {
 }
 function readStateRows(db, sessionId) {
   if (sessionId === "") return [];
-  const oldest = db.raw.prepare("SELECT seq FROM events WHERE session_id = ? AND kind = 'prompt' ORDER BY seq DESC LIMIT 1 OFFSET ?").get(sessionId, MAX_CANDIDATES);
-  return db.raw.prepare(
-    "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, CASE WHEN kind = 'decision' OR (kind = 'prompt' AND seq >= ?) THEN body ELSE '' END AS body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at FROM events WHERE session_id = ? ORDER BY seq ASC"
-  ).all(oldest?.seq ?? 0, sessionId);
+  const all = db.raw.prepare(
+    "SELECT seq, session_id, kind, NULL AS tool, NULL AS key, path, ok, '' AS body, turn FROM events WHERE session_id = ? ORDER BY seq ASC"
+  ).all(sessionId);
+  const newest = all.at(-1);
+  if (newest === void 0) return [];
+  const keyRow = db.raw.prepare("SELECT tool, key FROM events WHERE seq = ?");
+  const textRow = db.raw.prepare("SELECT key, body FROM events WHERE seq = ?");
+  const laterOk = db.raw.prepare(
+    "SELECT seq FROM events WHERE session_id = ? AND kind IN ('cmd', 'toolerr') AND key = ? AND seq > ? AND ok = 1 LIMIT 1"
+  );
+  const prompts = all.filter((r) => r.kind === "prompt");
+  const firstText = prompts.length > MAX_CANDIDATES ? prompts[prompts.length - 1 - MAX_CANDIDATES].seq : 0;
+  const out = [];
+  const lastFail = /* @__PURE__ */ new Map();
+  for (const r of all) {
+    const failing2 = (r.kind === "cmd" || r.kind === "toolerr") && r.ok !== 1;
+    const fetch3 = r.kind === "decision" || r.kind === "prompt" && r.seq >= firstText ? textRow : r.kind === "index" || failing2 ? keyRow : null;
+    if (fetch3 === null && r.kind !== "prompt" && r.kind !== "edit") continue;
+    if (fetch3 !== null) {
+      const got = fetch3.get(r.seq);
+      if (got === void 0) continue;
+      Object.assign(r, got);
+    }
+    if (failing2 && r.key !== null) lastFail.set(r.key, r.seq);
+    out.push(r);
+  }
+  for (const [key, seq] of lastFail) {
+    const hit = laterOk.get(sessionId, key, seq);
+    const r = hit === void 0 ? void 0 : rowAt(all, hit.seq);
+    if (r === void 0) continue;
+    r.key = key;
+    out.push(r);
+  }
+  out.sort((a, b) => a.seq - b.seq);
+  if (out.at(-1) !== newest) out.push(newest);
+  return out;
+}
+function rowAt(rows, seq) {
+  let lo = 0;
+  let hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = lo + hi >> 1;
+    if (rows[mid].seq < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return rows[lo]?.seq === seq ? rows[lo] : void 0;
 }
 function readEventBySeq(db, seq) {
   const row5 = db.raw.prepare("SELECT * FROM events WHERE seq = ?").get(seq);
@@ -9224,7 +9277,7 @@ function lineShape(text) {
 }
 
 // src/core/hooks/spool.ts
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 
 // src/core/index/units.ts
 function indentOf(line) {
@@ -9258,6 +9311,162 @@ function buildUnits(text) {
   return out;
 }
 
+// src/core/hooks/fallback.ts
+import { join as join7, resolve as resolve7 } from "node:path";
+var fs = process.getBuiltinModule("node:fs");
+function isRec(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function firstString(o, keys) {
+  for (const k of keys) if (typeof o[k] === "string") return o[k];
+  return "";
+}
+function inputOf(o) {
+  for (const k of HOOK_FAIL_INPUT_KEYS) {
+    let v = o[k];
+    if (typeof v === "string") {
+      try {
+        v = JSON.parse(v);
+      } catch {
+        v = void 0;
+      }
+    }
+    if (isRec(v)) return v;
+  }
+  return {};
+}
+function homeOf(env) {
+  return env.HOME ?? env.USERPROFILE ?? "";
+}
+function hookLogPath(env) {
+  const dir = env[DATA_DIR_ENV];
+  if (dir !== void 0 && dir !== "") return join7(dataRootOf(env, ""), HOOK_ERROR_LOG_FILE);
+  const home = homeOf(env);
+  return home === "" ? "" : join7(dataRootOf(env, home), HOOK_ERROR_LOG_FILE);
+}
+function errorLabel(err) {
+  const code = isRec(err) ? err.code : void 0;
+  if (typeof code === "string" && code !== "") return code;
+  return err instanceof Error ? err.name : "Error";
+}
+function logHookError(env, agent, stage, err) {
+  try {
+    const file2 = hookLogPath(env);
+    if (file2 === "") return;
+    fs.mkdirSync(join7(file2, ".."), { recursive: true });
+    const line = JSON.stringify({
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      agent,
+      stage,
+      label: errorLabel(err),
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack ?? "" : ""
+    });
+    fs.appendFileSync(file2, line + "\n");
+  } catch {
+    process.stderr.write("hooks: " + stage + " failed: " + (err instanceof Error ? err.message : String(err)) + "\n");
+  }
+}
+function reportDetached(agent, stage, err, line) {
+  if (getAdapter(agent)?.installMode === "in-process") logHookError(process.env, agent, stage, err);
+  else process.stderr.write(line);
+}
+function lastHookError(env) {
+  try {
+    const file2 = hookLogPath(env);
+    if (file2 === "" || !fs.existsSync(file2)) return null;
+    const fd = fs.openSync(file2, "r");
+    try {
+      const size = fs.fstatSync(fd).size;
+      const start = Math.max(0, size - HOOK_LOG_TAIL_BYTES);
+      const buf = Buffer.alloc(size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      const lines = buf.toString("utf8").split("\n");
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const j = JSON.parse(lines[i] ?? "");
+          if (typeof j.ts === "string" && typeof j.stage === "string" && typeof j.label === "string") return { ts: j.ts, stage: j.stage, label: j.label };
+        } catch {
+        }
+      }
+      return null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+var fired = false;
+function fault(env, stage) {
+  if (fired || env[HOOK_FAULT_ENV] !== stage) return;
+  fired = true;
+  throw new Error("injected fault at " + stage);
+}
+function nodeTooOld(version2) {
+  const a = (version2.startsWith("v") ? version2.slice(1) : version2).split(".");
+  const b = NODE_MIN.split(".");
+  for (let i = 0; i < b.length; i++) {
+    const x = Number(a[i] ?? 0) || 0;
+    const y = Number(b[i]);
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+function has2(list4, name) {
+  return list4 !== void 0 && list4.some((n) => n.toLowerCase() === name);
+}
+function kindOf(row5, name) {
+  const n = name.toLowerCase();
+  if (has2(row5.nativeTools.shell, n) || has2(HOOK_FAIL_TOOLS.shell, n)) return "shell";
+  if (has2(row5.nativeTools.read, n) || has2(HOOK_FAIL_TOOLS.read, n)) return "read";
+  if (has2(row5.nativeTools.grep, n) || has2(HOOK_FAIL_TOOLS.grep, n)) return "grep";
+  if (has2(row5.nativeTools.webfetch, n) || has2(HOOK_FAIL_TOOLS.fetch, n)) return "fetch";
+  return null;
+}
+function isPreTool(row5, event) {
+  const e = event.toLowerCase();
+  return HOOK_FAIL_PRE_EVENTS.includes(e) || (row5.eventMap.PreToolUse ?? "").toLowerCase() === e;
+}
+function bigFile(abs) {
+  try {
+    const st = fs.statSync(abs);
+    return st.isFile() && st.size > OUTPUT_CAP;
+  } catch {
+    return false;
+  }
+}
+function bigRead(agent, input, cwd) {
+  if ((input.offset ?? null) !== null || (input.limit ?? null) !== null) return false;
+  const many = Array.isArray(input[READ_PATH_LIST_KEY]) ? input[READ_PATH_LIST_KEY].filter((x) => typeof x === "string") : [];
+  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve7(cwd, p)) && !isMediaRead(agent, resolve7(cwd, p)) && !isOwnFile(agent, cwd, p));
+}
+function allowOutput(agent) {
+  try {
+    return getAdapter(agent).encode({ event: "PreToolUse", agent, sessionId: "", cwd: "", turn: 0 }, { kind: "allow" });
+  } catch {
+    return { stdout: "", exitCode: 0 };
+  }
+}
+function failureOutput(agent, raw, err, cwdFallback = "") {
+  const row5 = getAdapter(agent);
+  try {
+    if (!isRec(raw)) return allowOutput(agent);
+    if (!isPreTool(row5, firstString(raw, HOOK_FAIL_EVENT_KEYS))) return allowOutput(agent);
+    const name = firstString(raw, HOOK_FAIL_TOOL_KEYS);
+    if (name === "" || name.includes(OWN_TOOL_PREFIX)) return allowOutput(agent);
+    const kind = kindOf(row5, name);
+    if (kind === null) return allowOutput(agent);
+    const cwd = firstString(raw, HOOK_FAIL_CWD_KEYS) || cwdFallback;
+    if (kind === "read" && !bigRead(agent, inputOf(raw), cwd)) return allowOutput(agent);
+    const redirect = kind === "read" ? HOOK_FAIL_REDIRECT.read : HOOK_FAIL_REDIRECT[kind];
+    const reason = prefixToolNames(redirect, row5.toolNamePrefix) + "\n" + HOOK_FAIL_LINE(errorLabel(err), row5.toolNamePrefix);
+    return row5.encode({ event: "PreToolUse", agent, sessionId: "", cwd, turn: 0 }, { kind: "deny", reason });
+  } catch {
+    return { stdout: "", exitCode: 0 };
+  }
+}
+
 // src/core/hooks/spool.ts
 var { mkdirSync: mkdirSync3, readdirSync: readdirSync3, readFileSync: readFileSync5, renameSync: renameSync2, statSync: statSync4, unlinkSync, utimesSync, writeFileSync } = process.getBuiltinModule("node:fs");
 var SEEN_TAG = ".seen";
@@ -9281,15 +9490,15 @@ async function hookDb(project) {
   return db;
 }
 function spoolDir(project) {
-  return join7(project.projectDir, HOOK_SPOOL_DIR);
+  return join8(project.projectDir, HOOK_SPOOL_DIR);
 }
 function spool(project, op) {
   const dir = spoolDir(project);
   mkdirSync3(dir, { recursive: true });
   const name = String(Date.now()).padStart(NAME_TIME_DIGITS, "0") + "-" + String(process.pid) + "-" + String(nameSeq++).padStart(NAME_SEQ_DIGITS, "0");
-  const tmp = join7(dir, name + TMP_SUFFIX);
+  const tmp = join8(dir, name + TMP_SUFFIX);
   writeFileSync(tmp, JSON.stringify(op));
-  renameSync2(tmp, join7(dir, name + (op.t === "seen" ? SEEN_TAG : "") + OP_SUFFIX));
+  renameSync2(tmp, join8(dir, name + (op.t === "seen" ? SEEN_TAG : "") + OP_SUFFIX));
 }
 function runOp(db, op, chunks, cur) {
   if (op.t === "row") {
@@ -9309,11 +9518,24 @@ function runOp(db, op, chunks, cur) {
     return null;
   }
   const c = chunks ?? chunkText(op.text, "text", op.max);
+  const units = op.units ? buildUnits(op.text) : [];
+  let bytes6 = 0;
+  for (const x of c) bytes6 += x.bytes;
+  for (const u of units) bytes6 += u.body.length;
+  if (bytes6 > INDEX_WRITE_CHUNK) return storeSrc(db, op, c, units, chunks === void 0, cur);
+  try {
+    return withWrite(db, () => storeSrc(db, op, c, units, chunks === void 0, cur));
+  } catch (err) {
+    cur.op = op;
+    throw err;
+  }
+}
+function storeSrc(db, op, c, units, spooled, cur) {
   let id2 = op.id;
   if (id2 === null) {
     id2 = reserveSource(db, op.src, c);
     cur.op = { ...op, id: id2 };
-  } else if (chunks === void 0) {
+  } else if (spooled) {
     const sid = id2;
     const gone = withWrite(db, (h) => {
       if (h.raw.prepare("SELECT 1 AS x FROM sources WHERE id = ?").get(sid) === void 0) return true;
@@ -9324,7 +9546,7 @@ function runOp(db, op, chunks, cur) {
   }
   try {
     insertChunks(db, id2, op.src, c);
-    if (op.units) insertUnits(db, id2, op.src.sessionId, buildUnits(op.text));
+    if (op.units) insertUnits(db, id2, op.src.sessionId, units);
   } catch (err) {
     if (isBusy(err)) throw err;
     const sid = id2;
@@ -9359,7 +9581,7 @@ function readSeen(project, db, key) {
     let op = null;
     for (const n of [name, base + CLAIM_SUFFIX, base]) {
       try {
-        op = JSON.parse(readFileSync5(join7(dir, n), "utf8"));
+        op = JSON.parse(readFileSync5(join8(dir, n), "utf8"));
         break;
       } catch {
       }
@@ -9399,7 +9621,7 @@ function writeDetached(project, op, what, chunks) {
         busyUntil = Date.now() + HOOK_BUSY_MS;
         spool(project, op);
       } catch (e) {
-        process.stderr.write("hooks: " + what + " write failed: " + message(e) + "\n");
+        reportDetached(project.agent, what, e, "hooks: " + what + " write failed: " + message(e) + "\n");
       }
     }
   })();
@@ -9407,20 +9629,20 @@ function writeDetached(project, op, what, chunks) {
 function claim(dir, name) {
   let base = name;
   if (name.endsWith(OP_SUFFIX + CLAIM_SUFFIX)) {
-    const path8 = join7(dir, name);
+    const path8 = join8(dir, name);
     try {
       if (Date.now() - statSync4(path8).mtimeMs < SPOOL_CLAIM_STALE_MS) return null;
       base = name.slice(0, -CLAIM_SUFFIX.length);
-      renameSync2(path8, join7(dir, base));
+      renameSync2(path8, join8(dir, base));
     } catch {
       return null;
     }
   } else if (!name.endsWith(OP_SUFFIX)) {
     return null;
   }
-  const claimed = join7(dir, base + CLAIM_SUFFIX);
+  const claimed = join8(dir, base + CLAIM_SUFFIX);
   try {
-    renameSync2(join7(dir, base), claimed);
+    renameSync2(join8(dir, base), claimed);
     const now = /* @__PURE__ */ new Date();
     utimesSync(claimed, now, now);
     return claimed;
@@ -9446,7 +9668,7 @@ function drain(project, db) {
     try {
       op = JSON.parse(readFileSync5(claimed, "utf8"));
     } catch (err) {
-      process.stderr.write("hooks: pending write unreadable: " + message(err) + "\n");
+      reportDetached(project.agent, "spool", err, "hooks: pending write unreadable: " + message(err) + "\n");
       renameSync2(claimed, base + BAD_SUFFIX);
       continue;
     }
@@ -9464,7 +9686,7 @@ function drain(project, db) {
         }
         return true;
       }
-      process.stderr.write("hooks: pending write failed: " + message(err) + "\n");
+      reportDetached(project.agent, "spool", err, "hooks: pending write failed: " + message(err) + "\n");
       renameSync2(claimed, base + BAD_SUFFIX);
       continue;
     }
@@ -9565,158 +9787,6 @@ function shouldHint(db, sessionId, onceKey, everyN) {
   return db.raw.isTransaction ? decide2(db) : withWrite(db, decide2);
 }
 
-// src/core/hooks/fallback.ts
-import { join as join8, resolve as resolve7 } from "node:path";
-var fs = process.getBuiltinModule("node:fs");
-function isRec(v) {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-function firstString(o, keys) {
-  for (const k of keys) if (typeof o[k] === "string") return o[k];
-  return "";
-}
-function inputOf(o) {
-  for (const k of HOOK_FAIL_INPUT_KEYS) {
-    let v = o[k];
-    if (typeof v === "string") {
-      try {
-        v = JSON.parse(v);
-      } catch {
-        v = void 0;
-      }
-    }
-    if (isRec(v)) return v;
-  }
-  return {};
-}
-function homeOf(env) {
-  return env.HOME ?? env.USERPROFILE ?? "";
-}
-function hookLogPath(env) {
-  const dir = env[DATA_DIR_ENV];
-  if (dir !== void 0 && dir !== "") return join8(dataRootOf(env, ""), HOOK_ERROR_LOG_FILE);
-  const home = homeOf(env);
-  return home === "" ? "" : join8(dataRootOf(env, home), HOOK_ERROR_LOG_FILE);
-}
-function errorLabel(err) {
-  const code = isRec(err) ? err.code : void 0;
-  if (typeof code === "string" && code !== "") return code;
-  return err instanceof Error ? err.name : "Error";
-}
-function logHookError(env, agent, stage, err) {
-  try {
-    const file2 = hookLogPath(env);
-    if (file2 === "") return;
-    fs.mkdirSync(join8(file2, ".."), { recursive: true });
-    const line = JSON.stringify({
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      agent,
-      stage,
-      label: errorLabel(err),
-      message: err instanceof Error ? err.message : String(err),
-      stack: err instanceof Error ? err.stack ?? "" : ""
-    });
-    fs.appendFileSync(file2, line + "\n");
-  } catch {
-    process.stderr.write("hooks: " + stage + " failed: " + (err instanceof Error ? err.message : String(err)) + "\n");
-  }
-}
-function lastHookError(env) {
-  try {
-    const file2 = hookLogPath(env);
-    if (file2 === "" || !fs.existsSync(file2)) return null;
-    const fd = fs.openSync(file2, "r");
-    try {
-      const size = fs.fstatSync(fd).size;
-      const start = Math.max(0, size - HOOK_LOG_TAIL_BYTES);
-      const buf = Buffer.alloc(size - start);
-      fs.readSync(fd, buf, 0, buf.length, start);
-      const lines = buf.toString("utf8").split("\n");
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const j = JSON.parse(lines[i] ?? "");
-          if (typeof j.ts === "string" && typeof j.stage === "string" && typeof j.label === "string") return { ts: j.ts, stage: j.stage, label: j.label };
-        } catch {
-        }
-      }
-      return null;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
-}
-var fired = false;
-function fault(env, stage) {
-  if (fired || env[HOOK_FAULT_ENV] !== stage) return;
-  fired = true;
-  throw new Error("injected fault at " + stage);
-}
-function nodeTooOld(version2) {
-  const a = (version2.startsWith("v") ? version2.slice(1) : version2).split(".");
-  const b = NODE_MIN.split(".");
-  for (let i = 0; i < b.length; i++) {
-    const x = Number(a[i] ?? 0) || 0;
-    const y = Number(b[i]);
-    if (x !== y) return x < y;
-  }
-  return false;
-}
-function has2(list4, name) {
-  return list4 !== void 0 && list4.some((n) => n.toLowerCase() === name);
-}
-function kindOf(row5, name) {
-  const n = name.toLowerCase();
-  if (has2(row5.nativeTools.shell, n) || has2(HOOK_FAIL_TOOLS.shell, n)) return "shell";
-  if (has2(row5.nativeTools.read, n) || has2(HOOK_FAIL_TOOLS.read, n)) return "read";
-  if (has2(row5.nativeTools.grep, n) || has2(HOOK_FAIL_TOOLS.grep, n)) return "grep";
-  if (has2(row5.nativeTools.webfetch, n) || has2(HOOK_FAIL_TOOLS.fetch, n)) return "fetch";
-  return null;
-}
-function isPreTool(row5, event) {
-  const e = event.toLowerCase();
-  return HOOK_FAIL_PRE_EVENTS.includes(e) || (row5.eventMap.PreToolUse ?? "").toLowerCase() === e;
-}
-function bigFile(abs) {
-  try {
-    const st = fs.statSync(abs);
-    return st.isFile() && st.size > OUTPUT_CAP;
-  } catch {
-    return false;
-  }
-}
-function bigRead(agent, input, cwd) {
-  if ((input.offset ?? null) !== null || (input.limit ?? null) !== null) return false;
-  const many = Array.isArray(input[READ_PATH_LIST_KEY]) ? input[READ_PATH_LIST_KEY].filter((x) => typeof x === "string") : [];
-  return [firstString(input, READ_PATH_KEYS), ...many].some((p) => p !== "" && bigFile(resolve7(cwd, p)) && !isMediaRead(agent, resolve7(cwd, p)) && !isOwnFile(agent, cwd, p));
-}
-function allowOutput(agent) {
-  try {
-    return getAdapter(agent).encode({ event: "PreToolUse", agent, sessionId: "", cwd: "", turn: 0 }, { kind: "allow" });
-  } catch {
-    return { stdout: "", exitCode: 0 };
-  }
-}
-function failureOutput(agent, raw, err, cwdFallback = "") {
-  const row5 = getAdapter(agent);
-  try {
-    if (!isRec(raw)) return allowOutput(agent);
-    if (!isPreTool(row5, firstString(raw, HOOK_FAIL_EVENT_KEYS))) return allowOutput(agent);
-    const name = firstString(raw, HOOK_FAIL_TOOL_KEYS);
-    if (name === "" || name.includes(OWN_TOOL_PREFIX)) return allowOutput(agent);
-    const kind = kindOf(row5, name);
-    if (kind === null) return allowOutput(agent);
-    const cwd = firstString(raw, HOOK_FAIL_CWD_KEYS) || cwdFallback;
-    if (kind === "read" && !bigRead(agent, inputOf(raw), cwd)) return allowOutput(agent);
-    const redirect = kind === "read" ? HOOK_FAIL_REDIRECT.read : HOOK_FAIL_REDIRECT[kind];
-    const reason = prefixToolNames(redirect, row5.toolNamePrefix) + "\n" + HOOK_FAIL_LINE(errorLabel(err), row5.toolNamePrefix);
-    return row5.encode({ event: "PreToolUse", agent, sessionId: "", cwd, turn: 0 }, { kind: "deny", reason });
-  } catch {
-    return { stdout: "", exitCode: 0 };
-  }
-}
-
 // src/core/hooks/io.ts
 var { read: read2, writeSync } = process.getBuiltinModule("node:fs");
 
@@ -9740,13 +9810,18 @@ async function handleHook(agent, raw, env) {
     return EMPTY5;
   }
   const row5 = getAdapter(agent);
+  const lineOf3 = (stage, err, line) => line ?? "hooks: " + stage + " failed: " + message2(err) + "\n";
   const report2 = (stage, err, line) => {
     logHookError(env, agent, stage, err);
-    process.stderr.write(line ?? "hooks: " + stage + " failed: " + message2(err) + "\n");
+    process.stderr.write(lineOf3(stage, err, line));
   };
   const fail7 = (stage, err, line) => {
-    report2(stage, err, line);
-    return failureOutput(agent, raw, err);
+    if (row5.installMode !== "in-process") {
+      report2(stage, err, line);
+      return failureOutput(agent, raw, err);
+    }
+    logHookError(env, agent, stage, err);
+    return { ...failureOutput(agent, raw, err), stderr: lineOf3(stage, err, line).trimEnd(), label: errorLabel(err) };
   };
   if (process.versions.bun === void 0 && nodeTooOld(process.version)) {
     const err = new CtxError("NODE_TOO_OLD", { v: process.version });
@@ -9926,7 +10001,7 @@ function echoDetached(ev, project, prompt) {
     const part = optionEchoDecision(prompt, offered.labels, offered.seq);
     if (part !== null) writeDecisions(db, ev, project, [part]);
   }).catch((err) => {
-    process.stderr.write("hooks: decision write failed: " + message2(err) + "\n");
+    reportDetached(ev.agent, "decision", err, "hooks: decision write failed: " + message2(err) + "\n");
   });
 }
 function writeDecisions(db, ev, project, parts) {
@@ -9961,7 +10036,7 @@ function askDetached(ev, project, tool, text) {
     if (last2 === void 0 || ev.sessionId === "") return;
     metaSet(db, optionsKey(ev.sessionId), JSON.stringify({ seq: last2.seq, labels }));
   }).catch((err) => {
-    process.stderr.write("hooks: decision write failed: " + message2(err) + "\n");
+    reportDetached(ev.agent, "decision", err, "hooks: decision write failed: " + message2(err) + "\n");
   });
 }
 function toolSetSources(ev, project, env) {
@@ -10150,9 +10225,12 @@ async function postReplace(ev, row5, project, env, tool, result, text, persisted
   if (RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
   const prompt = await lastPrompt(project, ev.sessionId);
   const rankQuery = prompt.trim() === "" ? void 0 : intent + " " + prompt;
-  const handleLine = caller.ctx ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row5.toolNamePrefix, askedWords(intent, prompt, text)) : SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read);
-  const budget = replaceBudget(handleLine, moreLine2(intent, label2));
-  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, intent, project) : "") + (persistedFile !== void 0 && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
+  const wholeRead = RANGE_READ_TOOLS.includes(tool.canonicalName);
+  const asked = caller.ctx ? askedWords(intent, prompt, text) : "";
+  const handleLine = !caller.ctx ? SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read) : wholeRead ? REPLACE_READ_LINE(handle, result.bytes, row5.toolNamePrefix, asked) : REPLACE_HANDLE_LINE(intent, handle, result.bytes, row5.toolNamePrefix, asked);
+  const budgetLine = caller.ctx && wholeRead ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row5.toolNamePrefix, asked) : handleLine;
+  const budget = replaceBudget(budgetLine, moreLine2(intent, label2));
+  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, wholeRead ? "" : intent, project) : "") + (persistedFile !== void 0 && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
   const digest = shapeDigest(text, rankQuery ?? intent, SHAPE_RETURN_BYTES);
   if (digest !== null) return { kind: "replace", output: replaceOutput(digest, pointer) };
   const selected = selectChunksInMemory(chunks, intent, budget, label2, rankQuery);
@@ -10352,7 +10430,7 @@ function ownJournal() {
     try {
       appendEvent(await opening, ownCallRow(project, ctx, name, reply4));
     } catch (err) {
-      process.stderr.write("context-mode: no journal row: " + (err instanceof Error ? err.message : String(err)) + "\n");
+      reportDetached(project.agent, "journal", err, "context-mode: no journal row: " + (err instanceof Error ? err.message : String(err)) + "\n");
     }
   };
 }
@@ -28477,6 +28555,7 @@ function stopTree(pid, kill) {
 }
 var CODEX_PLUGIN_ID = `${SERVER_KEY}@${SERVER_KEY}`;
 var CODEX_UNTRUSTED_FIX = "run: context-mode setup";
+var CODEX_MODIFIED_STEP = 'Codex asks to approve plugin hooks again after each plugin update: type /hooks in Codex or restart Codex and pick "Trust all and continue", or ';
 function untrustedPluginHooksDetail(hooks) {
   const bad = hooks.filter((h) => !h.trusted);
   if (!bad.length) return void 0;
@@ -28484,7 +28563,7 @@ function untrustedPluginHooksDetail(hooks) {
   for (const h of bad) counts.set(h.status, (counts.get(h.status) ?? 0) + 1);
   const words2 = [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   const state = words2.length === 1 ? words2[0][0] : `${words2.map(([w]) => w).join(" or ")} (${words2.map(([w, n]) => `${n} ${w}`).join(", ")})`;
-  return `codex lists ${bad.length} of ${hooks.length} context-mode plugin hooks ${state}, so they do not run; ${CODEX_UNTRUSTED_FIX}`;
+  return `codex lists ${bad.length} of ${hooks.length} context-mode plugin hooks ${state}, so they do not run; ${counts.has("modified") ? CODEX_MODIFIED_STEP : ""}${CODEX_UNTRUSTED_FIX}`;
 }
 
 // src/core/ops/doctor-hook.ts
@@ -29248,8 +29327,8 @@ async function codexDb(project, adapter) {
     return null;
   }
 }
-function d1UpdateCommand(agent, env, other) {
-  return other === void 0 ? hostUpdateCommand(agent, env) : UNSUPPORTED_HOST_LINE(other.name);
+function d1UpdateCommand(agent, env, other, hostMajor) {
+  return other === void 0 ? hostUpdateCommand(agent, env, process.platform, hostMajor) : UNSUPPORTED_HOST_LINE(other.name);
 }
 function unsupportedRow(id2, h) {
   return { id: id2, label: DOCTOR_LABEL[id2], status: "WARN", detail: UNSUPPORTED_HOST_LINE(h.name) };
@@ -29295,7 +29374,7 @@ async function runDoctorChecks(ctx, adapter, host0) {
   let integrityFailed = false;
   let orphan = [];
   const checks = {
-    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
+    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other, ctx.hostMajor) }),
     D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: () => other !== void 0 ? unsupportedRow("D3", other) : checkHostConfig(adapter, env, project.worktree),
     // D-UNSUPPORTED-HOSTS-1
@@ -29335,7 +29414,7 @@ async function noProjectRows(ctx, adapter, host, missing2) {
   const other = adapter.installMode === "in-process" ? void 0 : unsupportedHostOf({ clientName: ctx.clientInfo?.name, bundleDir: host.bundleDir, env });
   const wait = (id2) => () => needsProjectRow(id2);
   const checks = {
-    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
+    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other, ctx.hostMajor) }),
     D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: other !== void 0 ? () => unsupportedRow("D3", other) : wait("D3"),
     D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
@@ -35695,8 +35774,8 @@ function pluginRootRow(adapter, env) {
   }
   return root === own2 ? [] : [row4(UPGRADE_PLUGIN_ROOT_AREA, root, own2)];
 }
-function hostRow(adapter, env) {
-  return row4(UPGRADE_HOST_AREA, "", hostUpdateCommand(adapter.id, env));
+function hostRow(adapter, env, hostMajor) {
+  return row4(UPGRADE_HOST_AREA, "", hostUpdateCommand(adapter.id, env, process.platform, hostMajor));
 }
 function upgrade(adapter, deps, home) {
   let removal = null;
@@ -35704,7 +35783,7 @@ function upgrade(adapter, deps, home) {
     const step5 = regenerateHostConfig(adapter, home, { env: deps.env, write: deps.write });
     const findings = detectV1(adapter.id, home, { project: deps.project.worktree, piAgentDir: piAgentDirOf(deps.env, home), claudeDir: claudeDirOf(deps.env, home), geminiDir: geminiDirOf(deps.env, home), copilotDir: copilotDirOf(deps.env, home), kiroDir: kiroDirOf(deps.env, home), opencodeDir: opencodeDirOf(deps.env, home) });
     removal = removeV1(adapter.id, findings, deps.project.worktree);
-    const rows = [hostRow(adapter, deps.env), ...step5, ...removal.rows];
+    const rows = [hostRow(adapter, deps.env, deps.hostMajor), ...step5, ...removal.rows];
     removal.commit();
     return rows;
   } catch (err) {
@@ -35733,7 +35812,7 @@ async function runUpgrade(input, deps) {
   return { text: renderTable(rows) + "\n\n" + UPGRADE_RESTART_LINE, isError: false, sandboxBytes: 0 };
 }
 async function handler8(input, ctx) {
-  return runUpgrade(input, { project: ctx.project, env: process.env, signal: ctx.signal });
+  return runUpgrade(input, { project: ctx.project, env: process.env, signal: ctx.signal, hostMajor: ctx.hostMajor });
 }
 var ctxUpgrade = Object.freeze({
   name: "ctx_upgrade",
@@ -35903,7 +35982,20 @@ async function setupLegacy(app) {
   const env = process.env;
   const turns = /* @__PURE__ */ new Map();
   const payloads = /* @__PURE__ */ new Map();
-  const call = (raw) => handleHook(AGENT, { ...raw, directory: cwd }, env);
+  const logged = /* @__PURE__ */ new Set();
+  const call = async (raw) => {
+    const out = await handleHook(AGENT, { ...raw, directory: cwd }, env);
+    const api = app.client?.app;
+    if (out.label === void 0 || out.stderr === void 0 || api?.log === void 0) return out;
+    const key = String(raw.sessionID ?? "") + "\0" + out.label;
+    if (logged.has(key)) return out;
+    logged.add(key);
+    try {
+      void Promise.resolve(api.log({ body: { service: PLUGIN_ID, level: "warn", message: out.stderr.split("\n", 1)[0] ?? "" } })).catch(() => void 0);
+    } catch {
+    }
+    return out;
+  };
   const turnOf = (sessionId) => turns.get(sessionId) ?? 0;
   function payloadFor2(sessionId) {
     let p = payloads.get(sessionId);
@@ -35936,6 +36028,7 @@ async function setupLegacy(app) {
           signal: toolCtx.abort ?? new AbortController().signal,
           protocolVersion: ""
         };
+        if (app.hostMajor !== void 0) ctx.hostMajor = app.hostMajor;
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : void 0);
         if (permission !== void 0) ctx.hostPermission = permission;
         if (permission === "wired") {
@@ -36071,6 +36164,7 @@ async function setup(ctx) {
   const assert2 = ctx.permission?.assert;
   const hooks = await setupLegacy({
     directory: ctx.location.directory,
+    hostMajor: 2,
     // D-1331-OC-PERM-1: ctx.permission.assert is the 2.x plugin check (anomalyco/opencode#50652); "missing" feeds D10.
     permission: typeof assert2 === "function" ? "wired" : "missing",
     assert: async (req, t) => {
@@ -36151,6 +36245,8 @@ async function server(input, _options) {
   const tool = {};
   const hooks = await setupLegacy({
     directory: input.directory,
+    client: input.client,
+    hostMajor: 1,
     tool(name, def) {
       const shape = def.args.shape;
       tool[name] = { ...def, args: shape ?? {} };
